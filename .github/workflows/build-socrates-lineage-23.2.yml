@@ -1,0 +1,890 @@
+name: Redmi K60 Pro (socrates) 内核构建 · BakaSU + SUSFS · lineage-23.2
+
+# ══════════════════════════════════════════════════════════════════
+# 设备：Redmi K60 Pro（代号 socrates，骁龙 8 Gen2 / sm8550）
+# 内核：5.15.211（GKI 2.0，纯 LLVM 构建，无 GCC 依赖）
+# 工具链：AOSP Clang r450784e（= clang 14.0.7，取自内核 build.config.constants）
+#
+# 已核实的事实（LineageOS/android_kernel_xiaomi_sm8550，lineage-23.2 分支）：
+#   · Makefile                 -> VERSION=5 PATCHLEVEL=15 SUBLEVEL=144
+#   · build.config.constants   -> BRANCH=android13-5.15 / CLANG_VERSION=r450784e
+#   · arch/arm64/configs/gki_defconfig              （721 行，含 LTO_CLANG_FULL + CFI_CLANG）
+#   · arch/arm64/configs/vendor/socrates_GKI.config  （38 行厂商片段）
+#   · drivers/Makefile、drivers/Kconfig 存在 -> BakaSU 的 kernel/setup.sh 可直接软链集成
+#   · arch/arm64/boot/dts/ 下没有 xiaomi / vendor 设备树目录，qcom/Makefile 里也没有 socrates
+#     -> 本仓库编不出 K60 Pro 的 dtb（设备树在 dtbo / vendor_boot），默认只编 Image，
+#        AnyKernel3 保留原 dtb（REPLACE_DTB=0）。
+#
+# SUSFS：https://gitlab.com/simonpunk/susfs4ksu 分支 gki-android13-5.15（与本内核基线一致）
+#   补丁 kernel_patches/50_add_susfs_in_gki-android14-5.15.patch（标准 git format-patch，
+#   改 block/ioprio.c、drivers/input/input.c、fs/*、kernel/sys.c、kernel/reboot.c 等 23 个文件）
+#   ✅ 已实测：gki-android13-5.15 补丁可应用到本内核；lineage-24.0(5.15.227)
+#      的 fs/stat.c 多了 if (error) goto out_path;，脚本会自动给补丁补上这两行上下文。
+#
+# BakaSU：kernel/Kconfig 中 Hooking Method 是 choice（默认 KSU_TRACEPOINT_HOOK，GKI2 5.10+ 标准），
+#   且自带 config KSU_SUSFS（SUSFS Inline Hook）=> 无需再打 SUSFS 的 KernelSU 侧补丁。
+#
+# ⚠️ 本文件是「结构正确、按已核实事实编写」的脚本，但内核整树编译能否一次通过，
+#    取决于 SUSFS 补丁与该机 5.15 树的实际匹配度；首次运行若失败，
+#    优先看「集成 SUSFS」和「生成内核配置」两步的日志。
+#
+# 资源提示：ubuntu-22.04 = 4 核 / 16GB / 约 14GB 磁盘。Full LTO + CFI 峰值内存较高，
+#   OOM 或磁盘吃紧时把 thin_lto 设为 true，或关闭 release / ccache。
+# ══════════════════════════════════════════════════════════════════
+
+env:
+  TZ: Asia/Shanghai
+
+  # ── 内核源码 ──
+  KERNEL_REPO: https://github.com/LineageOS/android_kernel_xiaomi_sm8550
+  KERNEL_NAME: Socrates-BakaSU-SUSFS
+  KERNEL_DEVICE: socrates
+  ARCH: arm64
+  OUT_DIR: "${{ github.workspace }}/out"
+
+  # ── 配置来源 ──
+  GKI_DEFCONFIG: gki_defconfig
+  VENDOR_FRAGMENT: arch/arm64/configs/vendor/socrates_GKI.config
+
+  # ── 工具链（内核仓库声明的版本）──
+  CLANG_REV: r450784e
+  CLANG_GIT: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+
+  # ── BakaSU / SUSFS ──
+  BAKASU_SETUP: https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh
+  SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu
+
+  # ── AnyKernel3 ──
+  ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3
+  ANYKERNEL_BRANCH: master
+
+  # ── 伪装值：仅作为脚本内普通变量传入。
+  #    KBUILD_BUILD_* 会被内核构建直接读取，所以不能在 workflow 级 env 无条件导出，
+  #    只有 fake_enabled 时由「伪装内核版本信息」步骤写入 $GITHUB_ENV ──
+  FAKE_EXTRAVERSION: ${{ inputs.fake_extraversion }}
+  FAKE_COMPILER: ${{ inputs.fake_compiler }}
+
+  # ── ccache ──
+  CCACHE_KEY: ccache-socrates-5.15.211-bakasu-susfs
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: '内核分支（LineageOS 仓库，本脚本固定使用对应分支）'
+        required: true
+        type: string
+        default: 'lineage-23.2'
+
+      ksu_enabled:
+        description: '是否集成 BakaSU'
+        required: true
+        type: boolean
+        default: true
+
+      bakasu_ref:
+        description: 'BakaSU 分支或标签（main=开发线，也可填 v1.x.x）'
+        required: false
+        type: string
+        default: 'main'
+
+      hook_method:
+        description: 'BakaSU Hook 方式（GKI2 5.15 推荐 tracepoint；manual 需自行通过 hook 校验）'
+        required: true
+        type: choice
+        options:
+          - tracepoint
+          - manual
+        default: 'tracepoint'
+
+      susfs_enabled:
+        description: '是否集成 SUSFS（打内核侧补丁 + 开启 CONFIG_KSU_SUSFS）'
+        required: true
+        type: boolean
+        default: true
+
+      susfs_branch:
+        description: 'SUSFS 补丁分支（本内核基线与 gki-android13-5.15 匹配，默认已改）'
+        required: true
+        type: choice
+        options:
+          - gki-android13-5.15
+          - gki-android14-5.15
+        default: 'gki-android13-5.15'
+
+      susfs_ksu_patch:
+        description: '额外应用 SUSFS 的 KernelSU 侧补丁（BakaSU 已内联支持，默认关闭）'
+        required: true
+        type: boolean
+        default: false
+
+      thin_lto:
+        description: '改用 Thin LTO（runner 内存吃紧/编译过慢时开启，默认保持官方 Full LTO）'
+        required: true
+        type: boolean
+        default: false
+
+      disable_cfi:
+        description: '关闭 CFI（仅当与 BakaSU/SUSFS 冲突导致编译失败时尝试，安全性下降）'
+        required: true
+        type: boolean
+        default: false
+
+      build_dtbs:
+        description: '是否执行 make dtbs（本仓库无 K60 Pro 设备树，默认关闭）'
+        required: true
+        type: boolean
+        default: false
+
+      use_anykernel:
+        description: '是否用 AnyKernel3 打包刷入包（关闭时仅上传 Image）'
+        required: true
+        type: boolean
+        default: true
+
+      fake_enabled:
+        description: '是否进行编译伪装（总开关；各项留空即保留真实值）'
+        required: true
+        type: boolean
+        default: true
+
+      ccache_enabled:
+        description: '是否启用 ccache 加速'
+        required: true
+        type: boolean
+        default: true
+
+      ccache_update:
+        description: '更新 ccache 缓存（更改编译配置后开启）'
+        required: true
+        type: boolean
+        default: false
+
+      release:
+        description: '是否发布到 GitHub Releases'
+        required: true
+        type: boolean
+        default: true
+
+      kernel_suffix:
+        description: '自定义内核后缀（开头勿加连字符）'
+        required: false
+        type: string
+        default: ''
+
+      clang_url:
+        description: '可选：自备 AOSP Clang 压缩包直链（.tar.gz/.tar.xz/.zip），留空走 googlesource 稀疏克隆'
+        required: false
+        type: string
+        default: ''
+
+      kbuild_build_user:
+        description: '伪装编译用户名 (KBUILD_BUILD_USER)'
+        required: false
+        type: string
+        default: 'builder'
+
+      kbuild_build_host:
+        description: '伪装编译主机名 (KBUILD_BUILD_HOST)'
+        required: false
+        type: string
+        default: 'android-builder'
+
+      kbuild_build_timestamp:
+        description: '伪装编译时间 (KBUILD_BUILD_TIMESTAMP)'
+        required: false
+        type: string
+        default: 'Fri Mar 28 13:14:00 CST 2025'
+
+      kbuild_build_version:
+        description: '伪装编译版本 (KBUILD_BUILD_VERSION)'
+        required: false
+        type: string
+        default: '1'
+
+      fake_extraversion:
+        description: '伪装内核版本后缀 (EXTRAVERSION)，留空保留真实值'
+        required: false
+        type: string
+        default: '-android13-g0a1b2c3d4e5f'
+
+      fake_compiler:
+        description: '伪装编译器信息 (LINUX_COMPILER)，留空保留真实值'
+        required: false
+        type: string
+        default: 'Android (7285413, based on r450784e) clang version 14.0.7 (https://android.googlesource.com/toolchain/llvm-project 4c603efb0cca071e9738af8b1dec1451fdd53e4f), LLD 14.0.7'
+
+jobs:
+  # ══════════════════════════════════════════════════════════
+  # 构建内核
+  # ══════════════════════════════════════════════════════════
+  build:
+    name: 构建 socrates 内核
+    runs-on: ubuntu-22.04
+    steps:
+      # ── 1. 初始化构建环境 ──
+      - name: 初始化构建环境
+        id: setup_env
+        run: |
+          echo "builddate=$(date +'%Y%m%d')" >> "$GITHUB_OUTPUT"
+
+          sudo sed -i '/azure.archive.ubuntu.com/d' /etc/apt/apt-mirrors.txt || true
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex \
+            libssl-dev libelf-dev \
+            curl git ca-certificates \
+            ccache zip unzip lz4 xz-utils \
+            python3 rsync liblz4-tool
+
+      # ── 2.5 加大 swap（Full LTO 链接 vmlinux.o 峰值内存常超过 runner 的 16GB，
+      #      不加 swap 就会出现 make: *** [vmlinux] Terminated）──
+      - name: 添加 swap
+        run: |
+          set -uo pipefail
+          SWAP_MB=$(free -m | awk '/^Swap:/{print $2}')
+          echo "当前 swap: ${SWAP_MB} MB"
+          if [ "${SWAP_MB:-0}" -lt 12288 ]; then
+            sudo fallocate -l 24G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=24576 status=none
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile || true
+          fi
+          free -h
+          nproc
+
+      # ── 2. 克隆内核源码 ──
+      - name: 克隆内核源码
+        run: |
+          git clone --depth=1 -j "$(nproc)" \
+            --branch "${{ inputs.kernel_branch }}" \
+            "${{ env.KERNEL_REPO }}" \
+            "${{ env.KERNEL_NAME }}"
+
+          cd "${{ env.KERNEL_NAME }}"
+          echo "内核版本: $(make -s kernelversion)"
+          echo "构建基线: $(grep -E 'BRANCH|CLANG_VERSION' build.config.constants | tr '\n' ' ')"
+          [ -d drivers ] || { echo "::error::未找到 drivers/ 目录"; exit 1; }
+
+      # ── 3. 获取工具链（AOSP Clang r450784e，纯 LLVM）──
+      # 三级策略：自备直链 -> googlesource 稀疏克隆（官方源）-> apt clang-14 兜底
+      - name: 获取工具链
+        run: |
+          set -uo pipefail
+          REV="${{ env.CLANG_REV }}"
+          WORK="${{ github.workspace }}/toolchain"
+          mkdir -p "$WORK"
+          BIN=""
+
+          # 方案 A：用户自备压缩包直链
+          URL="${{ inputs.clang_url }}"
+          if [ -n "$URL" ]; then
+            echo "::group::方案 A：下载自备工具链"
+            for i in 1 2 3; do
+              if wget -q -O "$WORK/tc.bin" "$URL"; then
+                case "$URL" in
+                  *.zip) unzip -q "$WORK/tc.bin" -d "$WORK" ;;
+                  *)     tar -xf "$WORK/tc.bin" -C "$WORK" ;;
+                esac
+                rm -f "$WORK/tc.bin"
+                BIN=$(find "$WORK" -maxdepth 3 -type d -name bin | head -n1)
+                break
+              fi
+              echo "下载失败，重试 $i/3 ..."; sleep 15
+            done
+            echo "::endgroup::"
+          fi
+
+          # 方案 B：AOSP 官方仓库稀疏 + 部分克隆（只拉 clang-rXXXXXX 一个目录，
+          #         PATH 直接指过去，不再复制一份，省约 1.5GB 磁盘）
+          if [ -z "$BIN" ]; then
+            echo "::group::方案 B：从 googlesource 稀疏检出 clang-$REV"
+            git clone --depth=1 --filter=blob:none --sparse \
+              "${{ env.CLANG_GIT }}" "$WORK/clang-src"
+            git -C "$WORK/clang-src" sparse-checkout set "clang-$REV"
+            if [ -d "$WORK/clang-src/clang-$REV/bin" ]; then
+              BIN="$WORK/clang-src/clang-$REV/bin"
+            fi
+            echo "::endgroup::"
+          fi
+
+          # 方案 C：apt 安装 LLVM/Clang 14，补齐 LLVM=1 需要的无后缀短名
+          if [ -z "$BIN" ]; then
+            echo "::group::方案 C：apt 兜底（clang-14 / lld-14 / llvm-14）"
+            sudo apt-get install -y clang-14 lld-14 llvm-14 binutils-aarch64-linux-gnu
+            mkdir -p "$WORK/apt-bin"
+            for t in clang clang++ ld.lld lld llvm-ar llvm-nm llvm-strip llvm-objcopy \
+                     llvm-objdump llvm-readelf llvm-size llvm-cov llvm-profdata; do
+              S=$(command -v "${t}-14" || true)
+              if [ -n "$S" ]; then ln -sf "$S" "$WORK/apt-bin/$t"; fi
+            done
+            BIN="$WORK/apt-bin"
+            echo "::warning::使用 apt 兜底工具链（非 AOSP 构建）。若报 CFI / LTO / 汇编器相关错误，"
+            echo "::warning::请用方案 A 提供 AOSP Clang $REV 压缩包直链，或重跑走方案 B。"
+            echo "::endgroup::"
+          fi
+
+          if [ -z "$BIN" ] || [ ! -d "$BIN" ]; then
+            echo "::error::未定位到工具链 bin 目录"
+            ls -R "$WORK" | head -40
+            exit 1
+          fi
+
+          echo "$BIN" >> "$GITHUB_PATH"
+          echo "TOOLCHAIN_BIN=$BIN" >> "$GITHUB_ENV"
+
+          echo "── 工具链自检 ──"
+          ls "$BIN" | grep -E '^(clang|ld.lld|llvm-ar|llvm-objcopy)$' || true
+          "$BIN/clang" --version | head -n2
+          "$BIN/ld.lld" --version | head -n1
+
+      # ── 4. 准备 AnyKernel3 ──
+      - name: 准备 AnyKernel3
+        if: inputs.use_anykernel
+        run: |
+          git clone --depth=1 --branch "${{ env.ANYKERNEL_BRANCH }}" \
+            "${{ env.ANYKERNEL_REPO }}" AnyKernel3
+
+          # K60 Pro 是 GKI 设备：boot.img 内只有内核 Image，设备树在 dtbo / vendor_boot。
+          # ak3-core.sh 只在 zip 里存在 dtb 文件时才替换 dtb，因此这里只放 Image，
+          # 原 dtb / dtbo 保持不动。变量名严格只用 osm0sis/AnyKernel3 master 的公开 API。
+          rm -f AnyKernel3/anykernel.sh
+          cat << 'AK3EOF' > AnyKernel3/anykernel.sh
+          properties() {
+            '
+            kernel.string=socrates BakaSU-SUSFS
+            ui1=Click OK to flash this kernel.
+            do.devicecheck=0
+            do.modules=0
+            do.systemless=1
+            do.cleanup=1
+            do.cleanuponabort=0
+            ';
+          }
+
+          BLOCK=/dev/block/bootdevice/by-name/boot
+          IS_SLOT_DEVICE=1
+          PATCH_VBMETA_FLAG=auto
+
+          . tools/ak3-core.sh
+          split_boot
+          flash_boot
+          AK3EOF
+
+      # ── 5. ccache 配置与恢复 ──
+      - name: 配置 ccache
+        if: inputs.ccache_enabled
+        run: |
+          ccache -o compression=true -o cache_dir=$HOME/.ccache
+          ccache -o max_size=1.5G
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+
+      - name: 载入 ccache 缓存
+        if: inputs.ccache_enabled && !inputs.ccache_update
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ${{ env.CCACHE_KEY }}-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ env.CCACHE_KEY }}-${{ runner.os }}-${{ github.ref_name }}-
+            ${{ env.CCACHE_KEY }}-${{ runner.os }}-
+            ${{ env.CCACHE_KEY }}-
+
+      - name: 清除旧 ccache 缓存
+        if: inputs.ccache_enabled && inputs.ccache_update
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PREFIX="${{ env.CCACHE_KEY }}-${{ runner.os }}-${{ github.ref_name }}-"
+          mapfile -t KEYS < <(gh cache list -R "${{ github.repository }}" \
+            --key "$PREFIX" --limit 100 --json key --jq '.[].key')
+          if [ "${#KEYS[@]}" -eq 0 ]; then
+            echo "未找到匹配前缀的旧缓存（$PREFIX）"
+          else
+            for k in "${KEYS[@]}"; do
+              if gh cache delete "$k" -R "${{ github.repository }}"; then
+                echo "已删除: $k"
+              else
+                echo "删除失败: $k"
+              fi
+            done
+          fi
+
+      # ── 6. 集成 BakaSU ──
+      - name: 集成 BakaSU
+        if: inputs.ksu_enabled
+        working-directory: ${{ env.KERNEL_NAME }}
+        run: |
+          set -uo pipefail
+
+          # 官方 setup.sh 要求根目录存在 drivers/（本仓库已确认存在）
+          [ -d drivers ] || { echo "::error::未找到 drivers/，setup.sh 无法挂载"; exit 1; }
+
+          # 清理可能的残留，保证幂等
+          rm -rf ./KernelSU ./drivers/kernelsu
+
+          curl -LSs "${{ env.BAKASU_SETUP }}" | bash -s "${{ inputs.bakasu_ref }}"
+
+          if [ ! -e drivers/kernelsu ]; then
+            echo "::error::drivers/kernelsu 未创建，BakaSU 集成失败"
+            exit 1
+          fi
+          if ! grep -q kernelsu drivers/Makefile; then
+            echo "::error::drivers/Makefile 未注入 kernelsu，集成失败"
+            exit 1
+          fi
+          echo "BakaSU 已链接至 $(readlink -f drivers/kernelsu)"
+          git -C KernelSU log -1 --oneline || true
+
+      # ── 7. 集成 SUSFS ──
+      - name: 集成 SUSFS
+        if: inputs.susfs_enabled
+        working-directory: ${{ env.KERNEL_NAME }}
+        env:
+          SUSFS_BRANCH: ${{ inputs.susfs_branch }}
+        run: |
+          set -uo pipefail
+
+          # SUSFS 的 CONFIG_KSU_SUSFS 依赖 KSU，必须先集成 BakaSU
+          if [ "${{ inputs.ksu_enabled }}" != "true" ]; then
+            echo "::error::SUSFS 依赖 BakaSU（CONFIG_KSU_SUSFS depends on KSU），请同时开启 ksu_enabled"
+            exit 1
+          fi
+
+          rm -rf /tmp/susfs
+          git clone --depth=1 --single-branch -b "$SUSFS_BRANCH" \
+            "${{ env.SUSFS_REPO }}" /tmp/susfs
+
+          # 补丁位于 kernel_patches/，命名形如 50_add_susfs_in_gki-android14-5.15.patch，
+          # 用通配兜住上游改名
+          PATCH=$(ls /tmp/susfs/kernel_patches/50_add_susfs_in_*.patch 2>/dev/null | head -n1)
+          if [ -z "$PATCH" ]; then
+            echo "::error::$SUSFS_BRANCH 分支未找到内核侧 SUSFS 补丁"
+            exit 1
+          fi
+          echo "使用补丁: $PATCH"
+
+          # lineage-24.0(5.15.227) 的 fs/stat.c 在 vfs_getattr 后多了
+          #   if (error) goto out_path;
+          # gki-android13-5.15 补丁的该 hunk 上下文对不上，这里自动补上两行上下文
+          if [ "$SUSFS_BRANCH" = "gki-android13-5.15" ] && grep -q 'goto out_path;' fs/stat.c; then
+            python3 - "$PATCH" <<'PYFIX'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          old = " \terror = vfs_getattr(&path, stat, request_mask, flags);\n+\n+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n+\tif (stat->result_mask & (STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT)) {"
+          new = " \terror = vfs_getattr(&path, stat, request_mask, flags);\n \tif (error)\n \t\tgoto out_path;\n+\n+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n+\tif (stat->result_mask & (STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT)) {"
+          if old in s:
+              open(p, "w").write(s.replace(old, new, 1))
+              print("已适配 fs/stat.c 的 error 检查上下文")
+          else:
+              print("补丁中未找到预期 hunk，按原样应用")
+          PYFIX
+          fi
+
+          if git apply --reverse --check "$PATCH" >/dev/null 2>&1; then
+            echo "SUSFS 补丁已应用，跳过"
+          elif git apply --check "$PATCH" >/dev/null 2>&1; then
+            git apply "$PATCH"
+            echo "git apply 成功"
+          elif patch -p1 -N --fuzz=3 -i "$PATCH"; then
+            echo "::warning::git apply 失败，已用 patch --fuzz=3 容忍上下文漂移完成应用，请务必真机验证"
+          else
+            echo "::error::SUSFS 补丁无法应用（当前分支 $SUSFS_BRANCH）。"
+            echo "::error::请尝试把 susfs_branch 切到另一个分支（gki-android13-5.15 / gki-android14-5.15）重试。"
+            exit 1
+          fi
+
+          # SUSFS 的头文件与 fs/susfs.c 不在 .patch 里，必须按官方 README 单独拷贝，
+          # 否则编译时报 fatal error: 'linux/susfs_def.h' file not found
+          if [ -d /tmp/susfs/kernel_patches/include/linux ]; then
+            mkdir -p include/linux
+            cp -f /tmp/susfs/kernel_patches/include/linux/*.h include/linux/
+            echo "已拷贝 SUSFS 头文件："
+            ls -1 include/linux/susfs*.h
+          fi
+          if [ -f /tmp/susfs/kernel_patches/fs/susfs.c ]; then
+            cp -f /tmp/susfs/kernel_patches/fs/susfs.c fs/susfs.c
+            echo "已拷贝 fs/susfs.c（对应 fs/Makefile 里的 obj-\$(CONFIG_KSU_SUSFS) += susfs.o）"
+          fi
+          if [ ! -f include/linux/susfs_def.h ]; then
+            echo "::error::include/linux/susfs_def.h 缺失，SUSFS 无法编译"
+            exit 1
+          fi
+
+          # KernelSU 侧补丁：BakaSU 已内联 CONFIG_KSU_SUSFS，默认不需要
+          if [ "${{ inputs.susfs_ksu_patch }}" = "true" ]; then
+            KPATCH=$(ls /tmp/susfs/kernel_patches/KernelSU/*.patch 2>/dev/null | head -n1)
+            if [ -n "$KPATCH" ] && [ -d drivers/kernelsu ]; then
+              echo "尝试应用 KernelSU 侧 SUSFS 补丁: $KPATCH"
+              if git apply -p2 --directory=drivers/kernelsu --check "$KPATCH" 2>/dev/null; then
+                git apply -p2 --directory=drivers/kernelsu "$KPATCH"
+                echo "已应用"
+              else
+                echo "::warning::KernelSU 侧补丁不适用（BakaSU 已内联支持），跳过"
+              fi
+            fi
+          fi
+
+          rm -rf /tmp/susfs
+
+      # ── 8. 版本伪装 ──
+      - name: 伪装内核版本信息
+        if: inputs.fake_enabled
+        working-directory: ${{ env.KERNEL_NAME }}
+        env:
+          # 经 env 传入而非在 run 里直接展开 ${{ }}，避免脚本注入
+          IN_BUILD_USER: ${{ inputs.kbuild_build_user }}
+          IN_BUILD_HOST: ${{ inputs.kbuild_build_host }}
+          IN_BUILD_TIMESTAMP: ${{ inputs.kbuild_build_timestamp }}
+          IN_BUILD_VERSION: ${{ inputs.kbuild_build_version }}
+        run: |
+          set -uo pipefail
+
+          # KBUILD_BUILD_*：只写入非空项，未写入的项由构建读取真实环境
+          if [ -n "$IN_BUILD_USER" ];      then echo "KBUILD_BUILD_USER=$IN_BUILD_USER"           >> "$GITHUB_ENV"; fi
+          if [ -n "$IN_BUILD_HOST" ];      then echo "KBUILD_BUILD_HOST=$IN_BUILD_HOST"           >> "$GITHUB_ENV"; fi
+          if [ -n "$IN_BUILD_TIMESTAMP" ]; then echo "KBUILD_BUILD_TIMESTAMP=$IN_BUILD_TIMESTAMP"  >> "$GITHUB_ENV"; fi
+          if [ -n "$IN_BUILD_VERSION" ];   then echo "KBUILD_BUILD_VERSION=$IN_BUILD_VERSION"     >> "$GITHUB_ENV"; fi
+
+          # EXTRAVERSION + 屏蔽 git 自动追加的 scm 尾巴
+          if [ -n "${FAKE_EXTRAVERSION}" ]; then
+            ESC=$(printf '%s\n' "${FAKE_EXTRAVERSION}" | sed 's/[&/\\]/\\&/g')
+            sed -i "s/^EXTRAVERSION =.*/EXTRAVERSION = ${ESC}/" Makefile
+            if ! head -n3 scripts/setlocalversion | grep -q '^exit 0'; then
+              sed -i '2i exit 0' scripts/setlocalversion
+            fi
+            echo "EXTRAVERSION 伪装为: ${FAKE_EXTRAVERSION}"
+          fi
+
+          # 伪装编译器字符串：5.15 的 scripts/mkcompile_h 里 LINUX_COMPILER 由
+          # printf '...%s...' "$CC_VERSION, $LD_VERSION" 生成，替换该拼接串即可。
+          if [ -n "${FAKE_COMPILER}" ]; then
+            ESCC=$(printf '%s\n' "${FAKE_COMPILER}" | sed 's/[&|\\]/\\&/g')
+            if grep -q '"\$CC_VERSION, \$LD_VERSION"' scripts/mkcompile_h; then
+              sed -i "s|\"\$CC_VERSION, \$LD_VERSION\"|\"${ESCC}\"|" scripts/mkcompile_h
+              echo "已伪装编译器信息"
+            else
+              echo "::warning::未在 scripts/mkcompile_h 找到预期拼接串，跳过编译器伪装（不影响编译）"
+            fi
+          fi
+
+      # ── 9. 生成 .config ──
+      # 合并顺序：gki_defconfig -> socrates_GKI.config -> custom.config -> olddefconfig
+      - name: 生成内核配置
+        working-directory: ${{ env.KERNEL_NAME }}
+        run: |
+          set -euo pipefail
+          OUT="${{ env.OUT_DIR }}"
+          FRAG="${{ github.workspace }}/custom.config"
+          MK="make O=$OUT ARCH=${{ env.ARCH }} CC=clang LD=ld.lld LLVM=1 LLVM_IAS=1"
+
+          mkdir -p "$OUT"
+          $MK ${{ env.GKI_DEFCONFIG }}
+
+          # 注意：merge_config.sh 在 -m 模式下把结果写入 $KCONFIG_CONFIG（默认是源码根的
+          # .config），必须显式指向 out/.config，否则合并结果会被后续 make 忽略。
+          KCONFIG_CONFIG="$OUT/.config" ./scripts/kconfig/merge_config.sh \
+            -m "$OUT/.config" "${{ env.VENDOR_FRAGMENT }}"
+
+          # 生成自定义片段（heredoc 内容与终止符必须留在块缩进基线，否则无法闭合）
+          cat > "$FRAG" << 'FRAGEOF'
+          # ===== BakaSU =====
+          CONFIG_KSU=y
+          FRAGEOF
+
+          if [ "${{ inputs.ksu_enabled }}" = "true" ]; then
+            # Hooking Method 是 choice，tracepoint 与 manual 只能二选一
+            if [ "${{ inputs.hook_method }}" = "manual" ]; then
+              {
+                echo "CONFIG_KSU_MANUAL_HOOK=y"
+                echo "CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y"
+                echo "CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y"
+                echo "CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y"
+              } >> "$FRAG"
+            else
+              echo "CONFIG_KSU_TRACEPOINT_HOOK=y" >> "$FRAG"
+            fi
+            {
+              echo "CONFIG_KSU_MULTI_MANAGER_SUPPORT=y"
+              echo "CONFIG_KALLSYMS=y"
+              echo "CONFIG_KPROBES=y"
+              echo "CONFIG_HAVE_KPROBES=y"
+            } >> "$FRAG"
+          else
+            echo "# CONFIG_KSU is not set" >> "$FRAG"
+          fi
+
+          if [ "${{ inputs.susfs_enabled }}" = "true" ]; then
+            {
+              echo "# ===== SUSFS（BakaSU 内联实现）====="
+              echo "CONFIG_KSU_SUSFS=y"
+              echo "CONFIG_KSU_SUSFS_SUS_PATH=y"
+              echo "CONFIG_KSU_SUSFS_SUS_MOUNT=y"
+              echo "CONFIG_KSU_SUSFS_SUS_KSTAT=y"
+              echo "CONFIG_KSU_SUSFS_SUS_MAP=y"
+              echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=y"
+              echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
+              echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
+              echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y"
+              echo "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
+            } >> "$FRAG"
+          fi
+
+          if [ "${{ inputs.thin_lto }}" = "true" ]; then
+            # LTO 是 choice，只写 THIN，由 olddefconfig 自行关掉 FULL
+            {
+              echo "# ===== LTO 降级为 thin ====="
+              echo "CONFIG_LTO_CLANG_THIN=y"
+            } >> "$FRAG"
+          fi
+
+          if [ "${{ inputs.disable_cfi }}" = "true" ]; then
+            {
+              echo "# ===== 关闭 CFI ====="
+              echo "# CONFIG_CFI_CLANG is not set"
+            } >> "$FRAG"
+          fi
+
+          echo "── 自定义片段 ──"
+          cat "$FRAG"
+
+          KCONFIG_CONFIG="$OUT/.config" ./scripts/kconfig/merge_config.sh \
+            -m "$OUT/.config" "$FRAG"
+
+          $MK olddefconfig
+
+          # 关键配置回显：符号没生效时第一时间可见
+          echo "── 生效的关键配置 ──"
+          grep -E '^CONFIG_(KSU|LTO|CFI|KALLSYMS|MODULES)[A-Z_]*=' "$OUT/.config" | sort || true
+
+          if [ "${{ inputs.ksu_enabled }}" = "true" ] && ! grep -q '^CONFIG_KSU=y' "$OUT/.config"; then
+            echo "::error::CONFIG_KSU 未生效（可能被 depends 挡住），请检查 hook_method 与内核 Kconfig"
+            exit 1
+          fi
+          if [ "${{ inputs.susfs_enabled }}" = "true" ] && ! grep -q '^CONFIG_KSU_SUSFS=y' "$OUT/.config"; then
+            echo "::error::CONFIG_KSU_SUSFS 未生效，请确认 SUSFS 补丁已应用且 BakaSU Kconfig 已注入"
+            exit 1
+          fi
+
+      # ── 10. 编译内核 ──
+      - name: 编译内核
+        working-directory: ${{ env.KERNEL_NAME }}
+        run: |
+          set -euo pipefail
+
+          if [ "${{ inputs.ccache_enabled }}" = "true" ]; then
+            CC_CMD="ccache clang"
+            ccache -z
+          else
+            CC_CMD="clang"
+          fi
+
+          # 未开启伪装时，把用户后缀作为 LOCALVERSION
+          if [ "${{ inputs.fake_enabled }}" != "true" ] && [ -n "${{ inputs.kernel_suffix }}" ]; then
+            export LOCALVERSION="-${{ inputs.kernel_suffix }}"
+          fi
+
+          TARGETS="Image"
+          if [ "${{ inputs.build_dtbs }}" = "true" ]; then
+            TARGETS="$TARGETS dtbs"
+          fi
+
+          JOBS=$(nproc)
+          # Full LTO 链接阶段是多线程吃内存，并行太高容易 OOM，这里压一档
+          if [ "${{ inputs.thin_lto }}" != "true" ] && [ "$JOBS" -gt 4 ]; then
+            JOBS=4
+          fi
+          echo "编译并行度: $JOBS"
+
+          if ! make -j"$JOBS" \
+            O="${{ env.OUT_DIR }}" \
+            ARCH="${{ env.ARCH }}" \
+            CC="$CC_CMD" \
+            LD=ld.lld \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            $TARGETS; then
+            echo "::error::编译失败。若日志末尾是 vmlinux 处的 Terminated，基本是内存不足："
+            echo "::error::请勾选 thin_lto（改用 Thin LTO）重跑，必要时再关闭 release 或 ccache。"
+            sudo dmesg | tail -n 40 || true
+            free -h || true
+            exit 1
+          fi
+
+      - name: 输出 ccache 统计
+        if: inputs.ccache_enabled && always()
+        run: ccache -s || true
+
+      - name: 保存 ccache 缓存
+        if: inputs.ccache_enabled
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ${{ env.CCACHE_KEY }}-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}
+
+      # ── 11. 校验产物 ──
+      - name: 校验内核镜像
+        id: prepare_image
+        run: |
+          set -euo pipefail
+          BOOT_DIR="${{ env.OUT_DIR }}/arch/${{ env.ARCH }}/boot"
+          BUILDDATE="${{ steps.setup_env.outputs.builddate }}"
+          SUFFIX="${{ inputs.kernel_suffix }}"
+          SUFFIX_STR="${SUFFIX:+-${SUFFIX}}"
+          IMAGE_NAME="Image-${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}${SUFFIX_STR}-${BUILDDATE}"
+          echo "image_name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+
+          if [ ! -f "${BOOT_DIR}/Image" ]; then
+            echo "::error::未找到 ${BOOT_DIR}/Image，构建失败"
+            exit 1
+          fi
+          echo "内核镜像: $(ls -lh "${BOOT_DIR}/Image" | awk '{print $5}')"
+          file "${BOOT_DIR}/Image" || true
+
+          if [ "${{ inputs.build_dtbs }}" = "true" ]; then
+            DTB_DIR="${BOOT_DIR}/dts"
+            if [ -d "$DTB_DIR" ] && find "$DTB_DIR" -name '*.dtb' -type f | grep -q .; then
+              find "$DTB_DIR" -name '*.dtb' -type f -exec cat {} + > "${BOOT_DIR}/dtb"
+              echo "dtb 合并完成: $(ls -lh "${BOOT_DIR}/dtb" | awk '{print $5}')"
+            else
+              echo "::warning::未编出任何 dtb（本仓库不含 K60 Pro 设备树，属预期情况）"
+            fi
+          fi
+
+      # ── 12. 打包 AnyKernel3 ──
+      - name: 打包 AnyKernel3
+        if: inputs.use_anykernel
+        id: pack_anykernel
+        run: |
+          set -euo pipefail
+          BOOT_DIR="${{ env.OUT_DIR }}/arch/${{ env.ARCH }}/boot"
+          BUILDDATE="${{ steps.setup_env.outputs.builddate }}"
+          SUFFIX="${{ inputs.kernel_suffix }}"
+          SUFFIX_STR="${SUFFIX:+-${SUFFIX}}"
+          AK3_NAME="${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}${SUFFIX_STR}_${BUILDDATE}"
+
+          cp -f "${BOOT_DIR}/Image" AnyKernel3/
+          for extra in Image.gz Image.lz4 dtb dtbo dtbo.img; do
+            if [ -f "${BOOT_DIR}/${extra}" ]; then
+              cp -f "${BOOT_DIR}/${extra}" AnyKernel3/
+            fi
+          done
+
+          ( cd AnyKernel3 && zip -q -r "${{ github.workspace }}/${AK3_NAME}.zip" . )
+          echo "ak3name=${AK3_NAME}.zip" >> "$GITHUB_OUTPUT"
+          ls -lh "${{ github.workspace }}/${AK3_NAME}.zip"
+
+      # ── 13. 上传产物 ──
+      - name: 上传 AnyKernel3 刷入包
+        if: inputs.use_anykernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack_anykernel.outputs.ak3name }}
+          path: ${{ github.workspace }}/${{ steps.pack_anykernel.outputs.ak3name }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: 上传 Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.prepare_image.outputs.image_name }}
+          path: ${{ env.OUT_DIR }}/arch/${{ env.ARCH }}/boot/Image
+          if-no-files-found: error
+          retention-days: 7
+
+  # ══════════════════════════════════════════════════════════
+  # 发布 Release
+  # ══════════════════════════════════════════════════════════
+  release:
+    name: 发布 Release
+    if: inputs.release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: 下载构建产物
+        uses: actions/download-artifact@v4
+        with:
+          path: ./release_files
+
+      - name: 设置发布环境变量
+        run: |
+          TIME="$(TZ='Asia/Shanghai' date +'%y%m%d%H%M%S')"
+          TIME_FORM="$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')"
+
+          if [ -n "${{ inputs.kernel_suffix }}" ]; then
+            FULL_VERSION="${{ env.KERNEL_NAME }}-${{ inputs.kernel_suffix }}"
+          else
+            FULL_VERSION="${{ env.KERNEL_NAME }}"
+          fi
+
+          if [ "${{ inputs.ksu_enabled }}" = "true" ]; then
+            KSU_STATUS="BakaSU (${{ inputs.hook_method }} hook, ${{ inputs.bakasu_ref }})"
+          else
+            KSU_STATUS="未集成"
+          fi
+
+          if [ "${{ inputs.susfs_enabled }}" = "true" ]; then
+            SUSFS_STATUS="已集成 (${{ inputs.susfs_branch }})"
+          else
+            SUSFS_STATUS="未集成"
+          fi
+
+          if [ "${{ inputs.thin_lto }}" = "true" ]; then LTO_DESC="Thin"; else LTO_DESC="Full(官方)"; fi
+          if [ "${{ inputs.disable_cfi }}" = "true" ]; then CFI_DESC="已关闭"; else CFI_DESC="保持开启"; fi
+
+          echo "TIME=$TIME"                  >> "$GITHUB_ENV"
+          echo "TIME_FORM=$TIME_FORM"        >> "$GITHUB_ENV"
+          echo "FULL_VERSION=$FULL_VERSION"  >> "$GITHUB_ENV"
+          echo "KSU_STATUS=$KSU_STATUS"      >> "$GITHUB_ENV"
+          echo "SUSFS_STATUS=$SUSFS_STATUS"  >> "$GITHUB_ENV"
+          echo "LTO_DESC=$LTO_DESC"          >> "$GITHUB_ENV"
+          echo "CFI_DESC=$CFI_DESC"          >> "$GITHUB_ENV"
+
+      - name: 创建 Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > release_notes.md << NOTEEOF
+          ### 构建信息
+          - 设备: socrates (Redmi K60 Pro / 骁龙 8 Gen2)
+          - 内核分支: ${{ inputs.kernel_branch }}（5.15.211, GKI 2.0）
+          - 内核名称: ${FULL_VERSION}
+          - 工具链: AOSP Clang ${{ env.CLANG_REV }}（clang 14.0.7），纯 LLVM
+          - 编译时间: ${TIME_FORM}
+          - BakaSU: ${KSU_STATUS}
+          - SUSFS: ${SUSFS_STATUS}
+          - LTO: ${LTO_DESC}
+          - CFI: ${CFI_DESC}
+          - AnyKernel3 打包: ${{ inputs.use_anykernel }}
+          - ccache 加速: ${{ inputs.ccache_enabled }}
+          - 编译伪装: ${{ inputs.fake_enabled }}
+
+          ### 刷入提示
+          - K60 Pro 为 GKI 设备：boot.img 只含内核 Image，设备树在 dtbo / vendor_boot，
+            本包只替换 Image，不动 dtb / dtbo。
+          - 刷入前务必备份原厂 boot.img，这是 bootloop 后的唯一退路。
+          - 需搭配与内核匹配的 BakaSU Manager。
+          NOTEEOF
+
+          shopt -s nullglob
+          RELEASE_FILES=()
+          for f in ./release_files/*/*.zip;  do RELEASE_FILES+=("$f"); done
+          for f in ./release_files/*/Image*; do RELEASE_FILES+=("$f"); done
+          if [ ${#RELEASE_FILES[@]} -eq 0 ]; then
+            echo "::error::未找到可发布的文件"
+            exit 1
+          fi
+
+          echo "即将发布:"
+          printf ' - %s\n' "${RELEASE_FILES[@]}"
+
+          gh release create "socrates-build-${TIME}" \
+            --repo "${{ github.repository }}" \
+            --title "${FULL_VERSION}-${TIME}" \
+            --notes-file release_notes.md \
+            "${RELEASE_FILES[@]}"
