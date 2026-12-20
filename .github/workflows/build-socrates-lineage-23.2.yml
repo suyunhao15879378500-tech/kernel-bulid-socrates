@@ -239,17 +239,44 @@ jobs:
 
       # ── 2.5 加大 swap（Full LTO 链接 vmlinux.o 峰值内存常超过 runner 的 16GB，
       #      不加 swap 就会出现 make: *** [vmlinux] Terminated）──
+      #      注意：部分 runner 上 /swapfile 已存在且已挂载，直接 fallocate/dd 覆写会报
+      #      "Text file busy"（ETXTBSY）。这里改为幂等逻辑：已启用则跳过，未挂载则先卸载重建。
       - name: 添加 swap
         run: |
           set -uo pipefail
+          SWAP_FILE=/swapfile
+          SWAP_SIZE=24G
+          SWAP_MB=24576
+          MIN_MB=12288
+
           SWAP_MB=$(free -m | awk '/^Swap:/{print $2}')
           echo "当前 swap: ${SWAP_MB} MB"
-          if [ "${SWAP_MB:-0}" -lt 12288 ]; then
-            sudo fallocate -l 24G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=24576 status=none
-            sudo chmod 600 /swapfile
-            sudo mkswap /swapfile
-            sudo swapon /swapfile || true
+
+          create_swap() {
+            # fallocate 在部分文件系统上不可用，失败回退 dd
+            sudo fallocate -l "$SWAP_SIZE" "$SWAP_FILE" \
+              || sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$SWAP_MB" status=none
+            sudo chmod 600 "$SWAP_FILE"
+            sudo mkswap "$SWAP_FILE"
+            sudo swapon "$SWAP_FILE" || true
+          }
+
+          if [ "${SWAP_MB:-0}" -ge "$MIN_MB" ]; then
+            echo "已有 ${SWAP_MB} MB swap，满足要求（≥ ${MIN_MB} MB），跳过创建"
+          elif swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SWAP_FILE"; then
+            echo "${SWAP_FILE} 已作为 swap 挂载（占用中，不可覆写），保持现状跳过创建"
+          elif [ -f "$SWAP_FILE" ]; then
+            echo "${SWAP_FILE} 已存在但未挂载，先 swapoff 并删除后重建"
+            sudo swapoff "$SWAP_FILE" || true
+            sudo rm -f "$SWAP_FILE"
+            create_swap
+          else
+            echo "创建 ${SWAP_SIZE} swap 文件"
+            create_swap
           fi
+
+          echo "── swap 状态 ──"
+          swapon --show || true
           free -h
           nproc
 
