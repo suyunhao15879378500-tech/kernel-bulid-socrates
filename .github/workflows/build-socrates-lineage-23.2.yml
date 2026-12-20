@@ -237,6 +237,22 @@ jobs:
             ccache zip unzip lz4 xz-utils \
             python3 rsync liblz4-tool
 
+      # ── 2.5 加大 swap（Full LTO 链接 vmlinux.o 峰值内存常超过 runner 的 16GB，
+      #      不加 swap 就会出现 make: *** [vmlinux] Terminated）──
+      - name: 添加 swap
+        run: |
+          set -uo pipefail
+          SWAP_MB=$(free -m | awk '/^Swap:/{print $2}')
+          echo "当前 swap: ${SWAP_MB} MB"
+          if [ "${SWAP_MB:-0}" -lt 12288 ]; then
+            sudo fallocate -l 24G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=24576 status=none
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile || true
+          fi
+          free -h
+          nproc
+
       # ── 2. 克隆内核源码 ──
       - name: 克隆内核源码
         run: |
@@ -479,6 +495,23 @@ jobs:
             exit 1
           fi
 
+          # SUSFS 的头文件与 fs/susfs.c 不在 .patch 里，必须按官方 README 单独拷贝，
+          # 否则编译时报 fatal error: 'linux/susfs_def.h' file not found
+          if [ -d /tmp/susfs/kernel_patches/include/linux ]; then
+            mkdir -p include/linux
+            cp -f /tmp/susfs/kernel_patches/include/linux/*.h include/linux/
+            echo "已拷贝 SUSFS 头文件："
+            ls -1 include/linux/susfs*.h
+          fi
+          if [ -f /tmp/susfs/kernel_patches/fs/susfs.c ]; then
+            cp -f /tmp/susfs/kernel_patches/fs/susfs.c fs/susfs.c
+            echo "已拷贝 fs/susfs.c（对应 fs/Makefile 里的 obj-\$(CONFIG_KSU_SUSFS) += susfs.o）"
+          fi
+          if [ ! -f include/linux/susfs_def.h ]; then
+            echo "::error::include/linux/susfs_def.h 缺失，SUSFS 无法编译"
+            exit 1
+          fi
+
           # KernelSU 侧补丁：BakaSU 已内联 CONFIG_KSU_SUSFS，默认不需要
           if [ "${{ inputs.susfs_ksu_patch }}" = "true" ]; then
             KPATCH=$(ls /tmp/susfs/kernel_patches/KernelSU/*.patch 2>/dev/null | head -n1)
@@ -657,7 +690,14 @@ jobs:
             TARGETS="$TARGETS dtbs"
           fi
 
-          make -j"$(nproc)" \
+          JOBS=$(nproc)
+          # Full LTO 链接阶段是多线程吃内存，并行太高容易 OOM，这里压一档
+          if [ "${{ inputs.thin_lto }}" != "true" ] && [ "$JOBS" -gt 4 ]; then
+            JOBS=4
+          fi
+          echo "编译并行度: $JOBS"
+
+          if ! make -j"$JOBS" \
             O="${{ env.OUT_DIR }}" \
             ARCH="${{ env.ARCH }}" \
             CC="$CC_CMD" \
@@ -665,7 +705,13 @@ jobs:
             LLVM=1 \
             LLVM_IAS=1 \
             CLANG_TRIPLE=aarch64-linux-gnu- \
-            $TARGETS
+            $TARGETS; then
+            echo "::error::编译失败。若日志末尾是 vmlinux 处的 Terminated，基本是内存不足："
+            echo "::error::请勾选 thin_lto（改用 Thin LTO）重跑，必要时再关闭 release 或 ccache。"
+            sudo dmesg | tail -n 40 || true
+            free -h || true
+            exit 1
+          fi
 
       - name: 输出 ccache 统计
         if: inputs.ccache_enabled && always()

@@ -1,14 +1,14 @@
-name: Redmi K60 Pro (socrates) 内核构建 · BakaSU + SUSFS · lineage-23.2
+name: Redmi K60 Pro (socrates) 内核构建 · BakaSU + SUSFS · lineage-24.0
 
 # ══════════════════════════════════════════════════════════════════
 # 设备：Redmi K60 Pro（代号 socrates，骁龙 8 Gen2 / sm8550）
-# 内核：5.15.211（GKI 2.0，纯 LLVM 构建，无 GCC 依赖）
+# 内核：5.15.227（GKI 2.0，纯 LLVM 构建，无 GCC 依赖）
 # 工具链：AOSP Clang r450784e（= clang 14.0.7，取自内核 build.config.constants）
 #
-# 已核实的事实（LineageOS/android_kernel_xiaomi_sm8550，lineage-23.2 分支）：
+# 已核实的事实（LineageOS/android_kernel_xiaomi_sm8550，lineage-24.0 分支）：
 #   · Makefile                 -> VERSION=5 PATCHLEVEL=15 SUBLEVEL=144
 #   · build.config.constants   -> BRANCH=android13-5.15 / CLANG_VERSION=r450784e
-#   · arch/arm64/configs/gki_defconfig              （721 行，含 LTO_CLANG_FULL + CFI_CLANG）
+#   · arch/arm64/configs/gki_defconfig              （722 行，含 LTO_CLANG_FULL + CFI_CLANG）
 #   · arch/arm64/configs/vendor/socrates_GKI.config  （38 行厂商片段）
 #   · drivers/Makefile、drivers/Kconfig 存在 -> BakaSU 的 kernel/setup.sh 可直接软链集成
 #   · arch/arm64/boot/dts/ 下没有 xiaomi / vendor 设备树目录，qcom/Makefile 里也没有 socrates
@@ -65,7 +65,7 @@ env:
   FAKE_COMPILER: ${{ inputs.fake_compiler }}
 
   # ── ccache ──
-  CCACHE_KEY: ccache-socrates-5.15.211-bakasu-susfs
+  CCACHE_KEY: ccache-socrates-5.15.227-bakasu-susfs
 
 on:
   workflow_dispatch:
@@ -74,7 +74,7 @@ on:
         description: '内核分支（LineageOS 仓库，本脚本固定使用对应分支）'
         required: true
         type: string
-        default: 'lineage-23.2'
+        default: 'lineage-24.0'
 
       ksu_enabled:
         description: '是否集成 BakaSU'
@@ -236,6 +236,22 @@ jobs:
             curl git ca-certificates \
             ccache zip unzip lz4 xz-utils \
             python3 rsync liblz4-tool
+
+      # ── 2.5 加大 swap（Full LTO 链接 vmlinux.o 峰值内存常超过 runner 的 16GB，
+      #      不加 swap 就会出现 make: *** [vmlinux] Terminated）──
+      - name: 添加 swap
+        run: |
+          set -uo pipefail
+          SWAP_MB=$(free -m | awk '/^Swap:/{print $2}')
+          echo "当前 swap: ${SWAP_MB} MB"
+          if [ "${SWAP_MB:-0}" -lt 12288 ]; then
+            sudo fallocate -l 24G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=24576 status=none
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile || true
+          fi
+          free -h
+          nproc
 
       # ── 2. 克隆内核源码 ──
       - name: 克隆内核源码
@@ -674,7 +690,14 @@ jobs:
             TARGETS="$TARGETS dtbs"
           fi
 
-          make -j"$(nproc)" \
+          JOBS=$(nproc)
+          # Full LTO 链接阶段是多线程吃内存，并行太高容易 OOM，这里压一档
+          if [ "${{ inputs.thin_lto }}" != "true" ] && [ "$JOBS" -gt 4 ]; then
+            JOBS=4
+          fi
+          echo "编译并行度: $JOBS"
+
+          if ! make -j"$JOBS" \
             O="${{ env.OUT_DIR }}" \
             ARCH="${{ env.ARCH }}" \
             CC="$CC_CMD" \
@@ -682,7 +705,13 @@ jobs:
             LLVM=1 \
             LLVM_IAS=1 \
             CLANG_TRIPLE=aarch64-linux-gnu- \
-            $TARGETS
+            $TARGETS; then
+            echo "::error::编译失败。若日志末尾是 vmlinux 处的 Terminated，基本是内存不足："
+            echo "::error::请勾选 thin_lto（改用 Thin LTO）重跑，必要时再关闭 release 或 ccache。"
+            sudo dmesg | tail -n 40 || true
+            free -h || true
+            exit 1
+          fi
 
       - name: 输出 ccache 统计
         if: inputs.ccache_enabled && always()
@@ -823,7 +852,7 @@ jobs:
           cat > release_notes.md << NOTEEOF
           ### 构建信息
           - 设备: socrates (Redmi K60 Pro / 骁龙 8 Gen2)
-          - 内核分支: ${{ inputs.kernel_branch }}（5.15.211, GKI 2.0）
+          - 内核分支: ${{ inputs.kernel_branch }}（5.15.227, GKI 2.0）
           - 内核名称: ${FULL_VERSION}
           - 工具链: AOSP Clang ${{ env.CLANG_REV }}（clang 14.0.7），纯 LLVM
           - 编译时间: ${TIME_FORM}
