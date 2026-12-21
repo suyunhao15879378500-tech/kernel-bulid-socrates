@@ -28,8 +28,17 @@ name: Redmi K60 Pro (socrates) 内核构建 · BakaSU + SUSFS · lineage-24.0
 #    取决于 SUSFS 补丁与该机 5.15 树的实际匹配度；首次运行若失败，
 #    优先看「集成 SUSFS」和「生成内核配置」两步的日志。
 #
-# 资源提示：ubuntu-22.04 = 4 核 / 16GB / 约 14GB 磁盘。Full LTO + CFI 峰值内存较高，
+# 资源提示：ubuntu-22.04 = 4 核 / 16GB。Full LTO + CFI 峰值内存较高，
 #   OOM 或磁盘吃紧时把 thin_lto 设为 true，或关闭 release / ccache。
+#
+# 本版（thinlto 修复版）相对上一版的三处改动，针对"勾了 thin 仍然失败"：
+#   ① swap 步骤重写：原逻辑在 GitHub runner 上必然走"已挂载→跳过"分支，
+#      24G swap 从未创建（失败日志里 Swap 一直是 3.0Gi 即为证据）。
+#   ② ThinLTO 片段显式关闭 CONFIG_LTO_CLANG_FULL / _NONE，并在 olddefconfig 后
+#      自检 LTO 到底切成了 Thin 还是仍是 Full，切不过去就直接报错退出，不浪费 22 分钟。
+#   ③ 编译步骤把完整输出落盘，失败时自动打印"真正的 error 行 + 上下文 + OOM 判定"，
+#      并上传 kernel-build.log artifact。原脚本失败时只打印 dmesg tail 和 free -h，
+#      日志末尾看到的那一大段内核启动信息并不是报错本身。
 # ══════════════════════════════════════════════════════════════════
 
 env:
@@ -237,47 +246,41 @@ jobs:
             ccache zip unzip lz4 xz-utils \
             python3 rsync liblz4-tool
 
-      # ── 2.5 加大 swap（Full LTO 链接 vmlinux.o 峰值内存常超过 runner 的 16GB，
-      #      不加 swap 就会出现 make: *** [vmlinux] Terminated）──
-      #      注意：部分 runner 上 /swapfile 已存在且已挂载，直接 fallocate/dd 覆写会报
-      #      "Text file busy"（ETXTBSY）。这里改为幂等逻辑：已启用则跳过，未挂载则先卸载重建。
+      # ── 2.5 加大 swap ──
+      # ⚠️ 原写法有个致命前提错误：GitHub ubuntu runner 自带的 /swapfile（约 3G）
+      #    开机就已经 swapon 挂载，脚本走到 "已挂载 → 保持现状跳过创建" 这条分支，
+      #    结果 24G swap 从来没被创建过（日志里 free -h 的 Swap 一直是 3.0Gi 就是证据）。
+      #    这里改为：不去动 /swapfile，另建一个独立 swap 文件，并按磁盘可用量动态定大小。
       - name: 添加 swap
         run: |
           set -uo pipefail
-          SWAP_FILE=/swapfile
-          SWAP_SIZE=24G
-          SWAP_MB=24576
-          MIN_MB=12288
+          EXTRA_SWAP=/swapfile-kbuild
+          # 目标额外 swap：最多 24G，且给源码+工具链+out 目录预留约 8G 磁盘
+          AVAIL_MB=$(df -m --output=avail / | tail -n1 | tr -d ' ')
+          SWAP_MB=$(( AVAIL_MB - 8192 ))
+          [ "$SWAP_MB" -gt 24576 ] && SWAP_MB=24576
+          [ "$SWAP_MB" -lt 4096 ]  && SWAP_MB=4096
+          echo "磁盘可用 ${AVAIL_MB} MB → 计划创建 ${SWAP_MB} MB 额外 swap"
 
-          SWAP_MB=$(free -m | awk '/^Swap:/{print $2}')
-          echo "当前 swap: ${SWAP_MB} MB"
-
-          create_swap() {
-            # fallocate 在部分文件系统上不可用，失败回退 dd
-            sudo fallocate -l "$SWAP_SIZE" "$SWAP_FILE" \
-              || sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$SWAP_MB" status=none
-            sudo chmod 600 "$SWAP_FILE"
-            sudo mkswap "$SWAP_FILE"
-            sudo swapon "$SWAP_FILE" || true
-          }
-
-          if [ "${SWAP_MB:-0}" -ge "$MIN_MB" ]; then
-            echo "已有 ${SWAP_MB} MB swap，满足要求（≥ ${MIN_MB} MB），跳过创建"
-          elif swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SWAP_FILE"; then
-            echo "${SWAP_FILE} 已作为 swap 挂载（占用中，不可覆写），保持现状跳过创建"
-          elif [ -f "$SWAP_FILE" ]; then
-            echo "${SWAP_FILE} 已存在但未挂载，先 swapoff 并删除后重建"
-            sudo swapoff "$SWAP_FILE" || true
-            sudo rm -f "$SWAP_FILE"
-            create_swap
+          if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$EXTRA_SWAP"; then
+            echo "$EXTRA_SWAP 已挂载，跳过"
           else
-            echo "创建 ${SWAP_SIZE} swap 文件"
-            create_swap
+            sudo rm -f "$EXTRA_SWAP"
+            sudo fallocate -l "${SWAP_MB}M" "$EXTRA_SWAP" \
+              || sudo dd if=/dev/zero of="$EXTRA_SWAP" bs=1M count="$SWAP_MB" status=none
+            sudo chmod 600 "$EXTRA_SWAP"
+            sudo mkswap "$EXTRA_SWAP"
+            if sudo swapon "$EXTRA_SWAP"; then
+              echo "已启用 $EXTRA_SWAP"
+            else
+              echo "::warning::swapon 失败，链接阶段内存不足的风险仍在"
+            fi
           fi
 
           echo "── swap 状态 ──"
           swapon --show || true
           free -h
+          df -h / | tail -n2
           nproc
 
       # ── 2. 克隆内核源码 ──
@@ -659,9 +662,13 @@ jobs:
           fi
 
           if [ "${{ inputs.thin_lto }}" = "true" ]; then
-            # LTO 是 choice，只写 THIN，由 olddefconfig 自行关掉 FULL
+            # LTO 是 choice。gki_defconfig 里带的是 CONFIG_LTO_CLANG_FULL=y，
+            # merge_config.sh 只做"追加覆盖"，olddefconfig 在 choice 里同时看到
+            # FULL=y 和 THIN=y 时不保证按预期切换。这里显式把 FULL / NONE 关掉。
             {
-              echo "# ===== LTO 降级为 thin ====="
+              echo "# ===== LTO 切换为 Thin ====="
+              echo "# CONFIG_LTO_NONE is not set"
+              echo "# CONFIG_LTO_CLANG_FULL is not set"
               echo "CONFIG_LTO_CLANG_THIN=y"
             } >> "$FRAG"
           fi
@@ -694,6 +701,26 @@ jobs:
             exit 1
           fi
 
+          # ── LTO 切换自检：勾了 thin 却仍是 FULL，说明 choice 没切过来，
+          #    此时后面 22 分钟的编译其实还是在跑 Full LTO，白等 ──
+          echo "── LTO / CFI 实际生效 ──"
+          grep -E '^CONFIG_(LTO|CFI)[A-Z_]*=' "$OUT/.config" | sort || true
+          grep -E '^# CONFIG_(LTO|CFI)[A-Z_]* is not set' "$OUT/.config" | sort || true
+          if [ "${{ inputs.thin_lto }}" = "true" ]; then
+            if grep -q '^CONFIG_LTO_CLANG_FULL=y' "$OUT/.config"; then
+              echo "::error::勾选了 thin_lto，但 .config 仍是 CONFIG_LTO_CLANG_FULL=y —— choice 未切换成功"
+              exit 1
+            fi
+            if ! grep -q '^CONFIG_LTO_CLANG_THIN=y' "$OUT/.config"; then
+              echo "::error::CONFIG_LTO_CLANG_THIN 未生效。检查 CONFIG_LTO / CONFIG_ARCH_HAS_LTO_CLANG 依赖，"
+              echo "::error::以及是否用了纯 LLVM 工具链（GCC 下 LTO_CLANG 整组不可选）"
+              exit 1
+            fi
+            echo "✅ Thin LTO 已生效"
+          else
+            echo "ℹ️ 本次为 $(grep -oE 'CONFIG_LTO_CLANG_(FULL|THIN)=y' "$OUT/.config" | head -n1 || echo 'LTO 未开启')"
+          fi
+
       # ── 10. 编译内核 ──
       - name: 编译内核
         working-directory: ${{ env.KERNEL_NAME }}
@@ -724,7 +751,13 @@ jobs:
           fi
           echo "编译并行度: $JOBS"
 
-          if ! make -j"$JOBS" \
+          # 把整份编译输出落盘，失败时才能回头定位"真正的 error 行"，
+          # 而不是只看 dmesg + free 这两个事后诊断（它们不含报错本身）。
+          BUILD_LOG="${RUNNER_TEMP:-/tmp}/kernel-build.log"
+          : > "$BUILD_LOG"
+
+          set +e
+          make -j"$JOBS" \
             O="${{ env.OUT_DIR }}" \
             ARCH="${{ env.ARCH }}" \
             CC="$CC_CMD" \
@@ -732,13 +765,46 @@ jobs:
             LLVM=1 \
             LLVM_IAS=1 \
             CLANG_TRIPLE=aarch64-linux-gnu- \
-            $TARGETS; then
-            echo "::error::编译失败。若日志末尾是 vmlinux 处的 Terminated，基本是内存不足："
-            echo "::error::请勾选 thin_lto（改用 Thin LTO）重跑，必要时再关闭 release 或 ccache。"
-            sudo dmesg | tail -n 40 || true
+            $TARGETS 2>&1 | tee "$BUILD_LOG"
+          MAKE_RC=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$MAKE_RC" -ne 0 ]; then
+            echo "::group::① 真正的报错（前 80 条匹配行）"
+            grep -n -E 'error:|fatal error|ld\.lld:|undefined symbol|duplicate symbol|relocation|No space left|Killed|Terminated|virtual memory exhausted|cannot find|Error [0-9]+|make\[[0-9]+\]' "$BUILD_LOG" | head -n 80 || true
+            echo "::endgroup::"
+
+            echo "::group::② 第一条报错的上下文（±20 行）"
+            LN=$(grep -n -E 'error:|fatal error|ld\.lld:' "$BUILD_LOG" | head -n1 | cut -d: -f1)
+            if [ -n "${LN:-}" ]; then
+              sed -n "$(( LN > 20 ? LN - 20 : 1 )),$(( LN + 20 ))p" "$BUILD_LOG"
+            else
+              echo "未匹配到 error: 关键字，给出日志末尾 120 行"
+              tail -n 120 "$BUILD_LOG"
+            fi
+            echo "::endgroup::"
+
+            echo "::group::③ 是不是 OOM"
             free -h || true
-            exit 1
+            sudo dmesg | grep -i -E 'oom|out of memory|killed process' | tail -n 25 || echo "dmesg 里没有 OOM 记录 → 不是内存问题，是代码/链接错误"
+            echo "::endgroup::"
+
+            echo "::group::④ 磁盘"
+            df -h | grep -E 'Filesystem|/|swap' | head -n 10 || true
+            echo "::endgroup::"
+
+            echo "::error::编译失败（exit $MAKE_RC）。完整日志见 artifact: kernel-build-log"
+            exit "$MAKE_RC"
           fi
+
+      - name: 上传编译日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-build-log-${{ github.run_number }}
+          path: ${{ runner.temp }}/kernel-build.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: 输出 ccache 统计
         if: inputs.ccache_enabled && always()
