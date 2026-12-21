@@ -133,7 +133,7 @@ on:
         options:
           - gki-android13-5.15
           - gki-android14-5.15
-        default: 'gki-android13-5.15'
+        default: 'gki-android14-5.15'
 
       susfs_ksu_patch:
         description: '额外应用 SUSFS 的 KernelSU 侧补丁（BakaSU 已内联支持，默认关闭）'
