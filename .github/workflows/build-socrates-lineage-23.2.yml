@@ -1056,7 +1056,7 @@ jobs:
           ### 刷入提示
           - K60 Pro 为 GKI 设备：boot.img 只含内核 Image，设备树在 dtbo / vendor_boot，
             本包只替换 Image，不动 dtb / dtbo。
-          - 刷入前务必备份原厂 boot.img，这是 bootloop 后的唯一退路。
+          - 刷入前务必备份原厂 boot.img。
           - 需搭配与内核匹配的 BakaSU Manager。
           NOTEEOF
 
