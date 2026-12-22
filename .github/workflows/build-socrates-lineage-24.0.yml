@@ -231,13 +231,13 @@ on:
         description: '伪装内核版本后缀 (EXTRAVERSION)，留空保留真实值'
         required: false
         type: string
-        default: '-android13-g0a1b2c3d4e5f'
+        default: ''
 
       fake_compiler:
         description: '伪装编译器信息 (LINUX_COMPILER)，留空保留真实值'
         required: false
         type: string
-        default: 'Android (7285413, based on r450784e) clang version 14.0.7 (https://android.googlesource.com/toolchain/llvm-project 4c603efb0cca071e9738af8b1dec1451fdd53e4f), LLD 14.0.7'
+        default: ''
 
 jobs:
   # ══════════════════════════════════════════════════════════
